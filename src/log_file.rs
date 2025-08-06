@@ -302,6 +302,16 @@ impl LogFile {
         }
     }
 
+    pub fn get_prev_visible_line(&self, start_line: usize) -> usize
+    {
+        for i in (0..start_line).rev() {
+            if self.is_line_visible(i) {
+                return i;
+            }
+        }
+        start_line
+    }
+
     pub fn search(
         &self,
         pattern: &str,

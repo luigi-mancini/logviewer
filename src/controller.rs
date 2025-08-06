@@ -300,7 +300,7 @@ impl Controller {
 
         if new_y < 0 {
             // Prevent moving cursor above the first line
-            self.start_line = self.start_line.saturating_sub(1);
+            self.start_line = self.log_file.get_prev_visible_line(self.start_line);
             self.end_line = self.start_line + self.rows;
             return Ok(true);
         } else if new_y > self.line_numbers.len() as i16 - 1 {
