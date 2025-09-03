@@ -18,7 +18,8 @@ struct Cli {
     filename: PathBuf, 
 }
 
-fn main() -> Result<()> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
     let args= Cli::parse();
 
     let target = Box::new(std::fs::File::create("app.log").unwrap());
@@ -51,7 +52,7 @@ fn main() -> Result<()> {
     info!("Starting log viewer application");
     if let Some(path) = args.filename.to_str() {
         let mut controller = controller::Controller::new(path)?;
-        controller.run()?;
+        controller.run().await?;
     } else {
         eprintln!("Invalid file path provided.");
         return Err(anyhow::anyhow!("Invalid file path"));

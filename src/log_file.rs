@@ -24,30 +24,79 @@ impl<'a> Line<'a> {
     }
 }
 
-pub struct LogFile {
-    mmap: Mmap,
-    line_starts: Vec<usize>,
-    line_lengths: Vec<usize>,
+pub struct LogFileState {
     line_visibility: Vec<bool>,
     backup_visibility: Option<Vec<bool>>,
     total_lines: usize,
 }
 
+impl LogFileState {
+    pub fn new(total_lines: usize) -> Self {
+        LogFileState {
+            line_visibility: vec![true; total_lines],
+            backup_visibility: None,
+            total_lines,
+        }
+    }
+
+    pub fn total_lines(&self) -> usize {
+        self.total_lines
+    }
+
+    pub fn visible_lines(&self) -> usize {
+        self.line_visibility.iter().filter(|&&visible| visible).count()
+    }
+
+    pub fn is_line_visible(&self, line_idx: usize) -> bool {
+        self.line_visibility.get(line_idx).copied().unwrap_or(false)
+    }
+
+    /// Hide a line
+    pub fn hide_line(&mut self, line_idx: usize) {
+        if line_idx < self.total_lines {
+            self.line_visibility[line_idx] = false;
+        }
+    }
+
+    /// Show a line
+    pub fn show_line(&mut self, line_idx: usize) {
+        if line_idx < self.total_lines {
+            self.line_visibility[line_idx] = true;
+        }
+    }
+
+    /// Hide all lines
+    pub fn hide_all(&mut self) {
+        self.line_visibility.fill(false);
+    }
+
+    /// Show all lines
+    pub fn show_all(&mut self) {
+        self.line_visibility.fill(true);
+    }
+}
+
+pub struct LogFile {
+    mmap: Mmap,
+    line_starts: Vec<usize>,
+    line_lengths: Vec<usize>,
+    total_lines: usize,
+}
+
+
 impl LogFile {
     /// Create a new LogFile from a file path
-    pub fn new<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+    pub fn new<P: AsRef<Path>>(path: P) -> io::Result<(Self, LogFileState)> {
         let file = File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
 
         if mmap.is_empty() {
-            return Ok(LogFile {
+            return Ok( (LogFile {
                 mmap,
                 line_starts: vec![0],
                 line_lengths: vec![0],
-                line_visibility: vec![true],
-                backup_visibility: None,
                 total_lines: 1,
-            });
+            }, LogFileState::new(1) ) );
         }
 
         // Build line index by scanning for newlines
@@ -78,32 +127,21 @@ impl LogFile {
         }
 
         let total_lines = line_starts.len();
-        let line_visibility = vec![true; total_lines];
 
-        Ok(LogFile {
+        Ok( (LogFile {
             mmap,
             line_starts,
             line_lengths,
-            line_visibility,
-            backup_visibility: None,
             total_lines,
-        })
-    }
+            }, 
+            LogFileState::new(total_lines) 
+        )  )
+     }
 
-    /// Get the total number of lines in the file
     pub fn total_lines(&self) -> usize {
         self.total_lines
     }
 
-    /// Get the number of currently visible lines
-    pub fn visible_lines(&self) -> usize {
-        self.line_visibility
-            .iter()
-            .filter(|&&visible| visible)
-            .count()
-    }
-
-    /// Get a line by index (0-based)
     pub fn get_line(&self, line_idx: usize) -> Option<&str> {
         if line_idx >= self.total_lines {
             return None;
@@ -130,75 +168,38 @@ impl LogFile {
         std::str::from_utf8(&self.mmap[start..end]).ok()
     }
 
-    /// Check if a line is visible
-    pub fn is_line_visible(&self, line_idx: usize) -> bool {
-        self.line_visibility.get(line_idx).copied().unwrap_or(false)
-    }
-
-    /// Hide a line
-    pub fn hide_line(&mut self, line_idx: usize) {
-        if line_idx < self.total_lines {
-            self.line_visibility[line_idx] = false;
-        }
-    }
-
-    /// Show a line
-    pub fn show_line(&mut self, line_idx: usize) {
-        if line_idx < self.total_lines {
-            self.line_visibility[line_idx] = true;
-        }
-    }
-
-    /// Hide all lines
-    pub fn hide_all(&mut self) {
-        self.line_visibility.fill(false);
-    }
-
-    /// Show all lines
-    pub fn show_all(&mut self) {
-        self.line_visibility.fill(true);
-    }
-
-    pub fn show_single_line(&mut self, line_idx: usize) {
-        if line_idx < self.total_lines {
-            self.backup_visibility = Some(self.line_visibility.clone());
-            self.line_visibility.fill(false);
-            self.line_visibility[line_idx] = true;
-        }
-    }
-
     /// Hide lines matching a predicate
-    pub fn hide_lines_matching<F>(&mut self, predicate: F)
+    pub fn hide_lines_matching<F>(&mut self, ls: &mut LogFileState, predicate: F)
     where
         F: Fn(&str) -> bool,
     {
         for i in 0..self.total_lines {
             if let Some(line) = self.get_line(i) {
                 if predicate(line) {
-                    self.line_visibility[i] = false;
+                    ls.line_visibility[i] = false;
                 }
             }
         }
     }
 
     /// Show lines matching a predicate
-    pub fn show_lines_matching<F>(&mut self, predicate: F)
+    pub fn show_lines_matching<F>(&mut self, ls: &mut LogFileState, predicate: F)
     where
         F: Fn(&str) -> bool,
     {
         for i in 0..self.total_lines {
             if let Some(line) = self.get_line(i) {
                 if predicate(line) {
-                    self.line_visibility[i] = true;
+                    ls.line_visibility[i] = true;
                 } else {
-                    self.line_visibility[i] = false;
+                    ls.line_visibility[i] = false;
                 }
             }
         }
     }
 
     /// Get a range of visible lines for display
-    pub fn get_visible_lines(&self, start_indx: usize, count: usize) -> Vec<Line> {
+    pub fn get_visible_lines(&self, ls: &mut LogFileState, start_indx: usize, count: usize) -> Vec<Line> {
         let mut result = Vec::new();
         let mut visible_count = 0;
 
@@ -206,7 +207,7 @@ impl LogFile {
         let indx = start_indx.min(self.total_lines);
 
         for i in indx..self.total_lines {
-            if !self.is_line_visible(i) {
+            if !ls.is_line_visible(i) {
                 continue; // Skip hidden lines
             }
 
@@ -222,7 +223,7 @@ impl LogFile {
         // If we didn't find enough visible lines, try to find the last visible line before start_indx
         if result.is_empty() {
             for i in (0..start_indx).rev() {
-                if self.is_line_visible(i) {
+                if ls.is_line_visible(i) {
                     if let Some(line) = self.get_line(i) {
                         result.push(Line::new(i, line));
                         break;
@@ -247,16 +248,16 @@ impl LogFile {
         num_lines_to_print.min(max_lines).min(rows_left)
     }
 
-    pub fn get_end_of_file(&self, rows: usize, cols: usize, max_row_per_line: usize) -> (usize, usize) {
-        self.get_pos_from_end_line(self.total_lines, rows, cols, max_row_per_line)
+    pub fn get_end_of_file(&self, ls: &LogFileState, rows: usize, cols: usize, max_row_per_line: usize) -> (usize, usize) {
+        self.get_pos_from_end_line(ls, self.total_lines, rows, cols, max_row_per_line)
     }
 
-    pub fn get_pos_from_end_line(&self, end_pos: usize, rows: usize, cols: usize, max_row_per_line: usize) -> (usize, usize) {
+    pub fn get_pos_from_end_line(&self, ls: &LogFileState, end_pos: usize, rows: usize, cols: usize, max_row_per_line: usize) -> (usize, usize) {
 
         let mut start_line = None;
         let mut end_line = None;
         for i in (0..end_pos).rev() {
-            if self.is_line_visible(i) {
+            if ls.is_line_visible(i) {
                 end_line = Some(i);
                 break;
             }
@@ -271,7 +272,7 @@ impl LogFile {
             );
 
             for i in (0..end_line).rev() {
-                if self.is_line_visible(i) {
+                if ls.is_line_visible(i) {
                     row_count += Self::num_lines_to_print(
                         self.line_lengths[i],
                         cols,
@@ -314,6 +315,7 @@ impl LogFile {
 
     pub fn search(
         &self,
+        ls: &LogFileState,
         pattern: &str,
         line_num: usize,
         search_current_line: bool,
@@ -331,7 +333,7 @@ impl LogFile {
             SearchDirection::Forward => {
                 for i in (line_num + offset)..self.total_lines {
                     
-                    if !self.is_line_visible(i) {
+                    if !ls.is_line_visible(i) {
                         continue; // Skip hidden lines
                     }
 
@@ -346,7 +348,7 @@ impl LogFile {
             }
             SearchDirection::Backward => {
                 for i in (0..=(line_num - offset)).rev() {
-                    if !self.is_line_visible(i) {
+                    if !ls.is_line_visible(i) {
                         continue; // Skip hidden lines
                     }
 
@@ -405,31 +407,31 @@ mod tests {
         let test_content = "Line 1\nLine 2\nLine 3\n";
         let file = create_test_file(test_content);
 
-        let viewer = LogFile::new(file.path()).unwrap();
+        let  (lf, lfs) = LogFile::new(file.path()).unwrap();
 
-        assert_eq!(viewer.total_lines(), 3);
-        assert_eq!(viewer.get_line(0), Some("Line 1"));
-        assert_eq!(viewer.get_line(1), Some("Line 2"));
-        assert_eq!(viewer.get_line(2), Some("Line 3"));
-        assert_eq!(viewer.get_line(3), None);
+        assert_eq!(lfs.total_lines(), 3);
+        assert_eq!(lf.get_line(0), Some("Line 1"));
+        assert_eq!(lf.get_line(1), Some("Line 2"));
+        assert_eq!(lf.get_line(2), Some("Line 3"));
+        assert_eq!(lf.get_line(3), None);
     }
-
+ 
     #[test]
     fn test_hide_show_lines() {
         let test_content = "Line 1\nLine 2\nLine 3\n";
         let file = create_test_file(test_content);
 
-        let mut viewer = LogFile::new(file.path()).unwrap();
+        let (_lf, mut lfs) = LogFile::new(file.path()).unwrap();
 
-        assert_eq!(viewer.visible_lines(), 3);
+        assert_eq!(lfs.visible_lines(), 3);
 
-        viewer.hide_line(1);
-        assert_eq!(viewer.visible_lines(), 2);
-        assert!(!viewer.is_line_visible(1));
+        lfs.hide_line(1);
+        assert_eq!(lfs.visible_lines(), 2);
+        assert!(!lfs.is_line_visible(1));
 
-        viewer.show_line(1);
-        assert_eq!(viewer.visible_lines(), 3);
-        assert!(viewer.is_line_visible(1));
+        lfs.show_line(1);
+        assert_eq!(lfs.visible_lines(), 3);
+        assert!(lfs.is_line_visible(1));
     }
 
     #[test]
@@ -437,9 +439,9 @@ mod tests {
         let test_content = "Line 1\nLine 2\nLine 3\nLine 4\n";
         let file = create_test_file(test_content);
 
-        let mut viewer = LogFile::new(file.path()).unwrap();
-        viewer.hide_line(1); // Hide "Line 2"
-        let visible = viewer.get_visible_lines(0, 10);
+        let  (lf, mut lfs) = LogFile::new(file.path()).unwrap();
+        lfs.hide_line(1); // Hide "Line 2"
+        let visible = lf.get_visible_lines(&mut lfs, 0, 10);
         assert_eq!(visible.len(), 3);
         assert_eq!(visible[0], Line::new(0, "Line 1"));
         assert_eq!(visible[1], Line::new(2, "Line 3"));
@@ -454,13 +456,13 @@ Error: another issue
 ";
         let file = create_test_file(test_content);
 
-        let viewer = LogFile::new(file.path()).unwrap();
+        let (lf, lfs) = LogFile::new(file.path()).unwrap();
 
-        let error_lines = viewer.search("Error", 0, true, SearchDirection::Forward);
+        let error_lines = lf.search(&lfs, "Error", 0, true, SearchDirection::Forward);
         assert_eq!(error_lines, Some(0));
 
 
-        let info_lines = viewer.search("Info", 0, true, SearchDirection::Forward);
+        let info_lines = lf.search(&lfs, "Info", 0, true, SearchDirection::Forward);
         assert_eq!(info_lines, Some(1));
     }
 
@@ -469,32 +471,32 @@ Error: another issue
         // Test with \n line endings
         let test_content_lf = "line 1\nline 22\nline 333\n";
         let file_lf = create_test_file(test_content_lf);
-        let viewer_lf = LogFile::new(file_lf.path()).unwrap();
-        assert_eq!(viewer_lf.line_lengths, vec![6, 7, 8]);
+        let (lf, _lfs) = LogFile::new(file_lf.path()).unwrap();
+        assert_eq!(lf.line_lengths, vec![6, 7, 8]);
 
         // Test with \r\n line endings
         let test_content_crlf = "line 1\r\nline 22\r\nline 333\r\n";
         let file_crlf = create_test_file(test_content_crlf);
-        let viewer_crlf = LogFile::new(file_crlf.path()).unwrap();
-        assert_eq!(viewer_crlf.line_lengths, vec![6, 7, 8]);
+        let (lf, _lfs) = LogFile::new(file_crlf.path()).unwrap();
+        assert_eq!(lf.line_lengths, vec![6, 7, 8]);
 
         // Test with mixed line endings
         let test_content_mixed = "line 1\nline 22\r\nline 333\n";
         let file_mixed = create_test_file(test_content_mixed);
-        let viewer_mixed = LogFile::new(file_mixed.path()).unwrap();
-        assert_eq!(viewer_mixed.line_lengths, vec![6, 7, 8]);
+        let (lf, _lfs) = LogFile::new(file_mixed.path()).unwrap();
+        assert_eq!(lf.line_lengths, vec![6, 7, 8]);
 
         // Test with no trailing newline
         let test_content_no_newline = "line 1\nline 22";
         let file_no_newline = create_test_file(test_content_no_newline);
-        let viewer_no_newline = LogFile::new(file_no_newline.path()).unwrap();
-        assert_eq!(viewer_no_newline.line_lengths, vec![6, 7]);
+        let (lf, _lfs) = LogFile::new(file_no_newline.path()).unwrap();
+        assert_eq!(lf.line_lengths, vec![6, 7]);
 
         // Test with empty file
         let test_content_empty = "";
         let file_empty = create_test_file(test_content_empty);
-        let viewer_empty = LogFile::new(file_empty.path()).unwrap();
-        assert_eq!(viewer_empty.line_lengths, vec![0]);
+        let (lf, _lfs) = LogFile::new(file_empty.path()).unwrap();
+        assert_eq!(lf.line_lengths, vec![0]);
     }
 
 }

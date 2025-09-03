@@ -1,4 +1,4 @@
-use crate::log_file::{LogFile, SearchDirection};
+use crate::log_file::{LogFile, LogFileState, SearchDirection};
 use crate::log_viewer::LogViewer;
 
 use anyhow::Result;
@@ -9,6 +9,7 @@ pub fn handle_command(
     input: &str,
     line_num: usize,
     lf: &mut LogFile,
+    lfs: &mut LogFileState,
     lv: &mut LogViewer,
 ) -> Result<Option<usize>> {
     let trimmed_input = input.trim();
@@ -26,6 +27,7 @@ pub fn handle_command(
             if parts.is_empty() { "" } else { &parts[0] },
             line_num,
             lf,
+            lfs,
             lv,
             if first_char == '/' {
                 SearchDirection::Forward
@@ -73,7 +75,7 @@ pub fn handle_command(
                     return Ok(None); // No pattern provided
                 }
 
-                lf.hide_lines_matching(|line| line.contains(&args[0]));
+                lf.hide_lines_matching(lfs, |line| line.contains(&args[0]));
 
             }
             "sh" | "show" => {
@@ -82,7 +84,7 @@ pub fn handle_command(
                     return Ok(None); // No pattern provided
                 }
 
-                lf.show_lines_matching(|line| line.contains(&args[0]));
+                lf.show_lines_matching(lfs, |line| line.contains(&args[0]));
 
             }
             "set" => {
@@ -113,6 +115,7 @@ pub fn search(
     pattern: &str,
     line_num: usize,
     lf: &LogFile,
+    lfs: &mut LogFileState,
     lv: &mut LogViewer,
     direction: SearchDirection,
 ) -> Option<usize> {
@@ -128,5 +131,5 @@ pub fn search(
     }
 
     lv.search_pattern = Some(pattern.to_string());
-    lf.search(&pattern, line_num, search_current_line, direction)
+    lf.search(lfs, &pattern, line_num, search_current_line, direction)
 }

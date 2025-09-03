@@ -2,10 +2,13 @@ use crate::command_handler::handle_command;
 use crate::log_file;
 use crate::log_viewer;
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, EventStream};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::io::Write;
 use tempfile::NamedTempFile;
+use tokio::sync::mpsc;
+use futures_util::stream::StreamExt;
+
 
 use log::debug;
 
@@ -20,8 +23,14 @@ struct ViewState {
     cursor: (u16, u16),
 }
 
+struct TaskResult {
+    line_num: usize,
+    result: Result<Option<usize>>,
+}
+
 pub struct Controller {
     log_file: log_file::LogFile,
+    log_file_state: log_file::LogFileState,
     log_viewer: log_viewer::LogViewer,
     running: bool,
     start_line: usize,
@@ -34,16 +43,21 @@ pub struct Controller {
     expanded_log_file: Option<log_file::LogFile>,
     mode: ViewMode,
     normal_view_state: ViewState,
+
+    task_receiver: mpsc::Receiver<TaskResult>,
+    task_sender: mpsc::Sender<TaskResult>,
 }
 
 impl Controller {
     pub fn new(log_file_path: &str) -> anyhow::Result<Self> {
-        let log_file = log_file::LogFile::new(log_file_path)?;
+        let (log_file, log_file_state) = log_file::LogFile::new(log_file_path)?;
         let log_viewer = log_viewer::LogViewer::new();
         let (rows, cols) = log_viewer.get_row_cols()?;
+        let (tx, rx) = mpsc::channel(100); // Create the channel  
 
         Ok(Controller {
             log_file,
+            log_file_state,
             log_viewer,
             running: true,
             start_line: 0,
@@ -60,10 +74,12 @@ impl Controller {
                 end_line: 0,
                 cursor: (0, 0),
             },
+            task_receiver: rx,
+            task_sender: tx,
         })
     }
 
-    pub fn run(&mut self) -> anyhow::Result<()> {
+    pub async fn run(&mut self) -> anyhow::Result<()> {
         let (rows, _) = self.log_viewer.get_row_cols()?;
         self.start_line = 0;
         self.end_line = rows;
@@ -71,26 +87,38 @@ impl Controller {
         self.draw()?;
         enable_raw_mode()?;
 
+        let mut event_stream = EventStream::new();
+
         while self.running {
             let mut redraw = false;
 
-            // Check for events with timeout
-            if event::poll(std::time::Duration::from_millis(100))? {
-                match event::read()? {
-                    Event::Key(key) => {
-                        redraw = self.handle_key_event(key)?;
+            tokio::select! {
+                Some(task_result) = self.task_receiver.recv() => {
+                    // Handle the task result
+                    if let Ok(Some(line_num)) = task_result.result {
+                        self.start_line = line_num;
+                        self.end_line = (self.start_line + self.rows).min(self.get_active_log_file().total_lines());
+                        self.cursor = (0, 0);
+                        self.log_viewer.set_cursor(self.cursor.0, self.cursor.0)?;
+                        redraw = true;
                     }
-                    Event::Resize(width, height) => {
-                        self.handle_resize(width, height)?;
-                        redraw = true; // Redraw on resize
-                    }
-                    _ => {}
                 }
+                Some(Ok(event)) = event_stream.next() => {
+                    match event {
+                        Event::Key(key) => {
+                            redraw = self.handle_key_event(key)?;
+                        }
+                        Event::Resize(width, height) => {
+                            self.handle_resize(width, height)?;
+                            redraw = true; // Redraw on resize
+                        }
+                        _ => {}
+                    }
+                }
+            }
 
-                // Redraw after handling event
-                if redraw && self.running {
-                    self.draw()?;
-                }
+            if redraw && self.running {
+                self.draw()?;
             }
         }
 
@@ -145,7 +173,7 @@ impl Controller {
         self.temp_file = Some(temp_file);
 
         // Create new LogFile for the temp file
-        let new_log_file = log_file::LogFile::new(&temp_path)?;
+        let (new_log_file, _new_log_file_state) = log_file::LogFile::new(&temp_path)?;
         self.expanded_log_file = Some(new_log_file);
 
         // Switch mode and reset view
@@ -201,6 +229,7 @@ impl Controller {
                             &input,
                             self.get_current_line_number(),
                             &mut self.log_file,
+                            &mut self.log_file_state,
                             &mut self.log_viewer,
                         );
                     }
@@ -282,12 +311,12 @@ impl Controller {
             }
             KeyCode::Char('G') | KeyCode::Char('>')=> {
                 // Go to the last line
-                (self.start_line, self.end_line) = self.log_file.get_end_of_file(self.rows, self.cols, 3);
+                (self.start_line, self.end_line) = self.log_file.get_end_of_file(&self.log_file_state, self.rows, self.cols, 3);
                 self.cursor = (0, 0);
                 self.log_viewer.set_cursor(0, 0)?;
             }
             KeyCode::Char('x') => {
-                self.log_file.hide_line(self.get_current_line_number());
+                self.log_file_state.hide_line(self.get_current_line_number());
             }
             _ => {}
         }
@@ -340,7 +369,7 @@ impl Controller {
 
     fn page_up(&mut self) {
         debug!("Page up called");
-	(self.start_line, self.end_line) = self.log_file.get_pos_from_end_line(self.start_line, self.rows, self.cols, 3);
+	(self.start_line, self.end_line) = self.log_file.get_pos_from_end_line(&self.log_file_state, self.start_line, self.rows, self.cols, 3);
     }
 
     fn page_down(&mut self) {
@@ -392,7 +421,7 @@ impl Controller {
         };
 
         debug!("Drawing lines from {} rows {}", *start_line, *rows);
-        let visible_lines = active_log_file.get_visible_lines(*start_line, *rows);
+        let visible_lines = active_log_file.get_visible_lines(&mut self.log_file_state, *start_line, *rows);
         *line_numbers = log_viewer.print_screen(&visible_lines)?;
         debug!("Line numbers: {:?}", line_numbers);
 
@@ -409,3 +438,5 @@ impl Controller {
         Ok(())
     }
 }
+
+
